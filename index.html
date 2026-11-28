@@ -1,0 +1,1749 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>X68000 VGM Player</title>
+<style>
+  #viewBar { margin-top:8px; font:13px sans-serif; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  #viewBar button[aria-pressed=true] { background:#2b4f86; color:#fff; }
+  #viewBar label { display:inline-flex; gap:4px; align-items:center; }
+  #oscCanvas { display:block; width:min(100%, 960px); aspect-ratio:8/5; background:#000; margin-top:8px; }
+  #oscCanvas[hidden], #meterCanvas[hidden] { display:none; }
+  #meterCanvas { display:block; width:min(100%, 960px); aspect-ratio:8/5; image-rendering:pixelated;
+                 background:#000; cursor:pointer; margin-top:8px; }
+</style>
+</head>
+<body>
+
+<h1>X68000 Web <small>(YM2151 + MSM6258)</small></h1>
+    <input type="file" id="fileInput" accept=".vgm,.vgz">
+    <div id="status" style="font:13px sans-serif;margin-top:6px"></div>
+    <div id="viewBar">
+      <button id="btnViewMain" type="button" aria-pressed="true">メーター</button>
+      <button id="btnViewScope" type="button" aria-pressed="false">オシロ</button>
+      <span id="scopeCtl" hidden>
+        <label>時間幅 <input type="range" id="scWin" min="10" max="100" value="10"><output id="scWinV">40ms</output></label>
+        <label>振幅 <input type="range" id="scAmp" min="0.25" max="8" step="0.25" value="0.25"><output id="scAmpV">x1</output></label>
+        <label><input type="checkbox" id="scNorm" checked> 正規化</label>
+      </span>
+    </div>
+    <canvas id="meterCanvas" width="640" height="400"></canvas>
+    <canvas id="oscCanvas" width="1280" height="800" hidden></canvas>
+    <div class="hint">クリック: 配色切替 / スペース: 一時停止 / O: オシロ切替 (VGM/VGZ: YM2151 + OKIM6258)</div>
+<script>
+'use strict';
+
+class VGMParser {
+  constructor(arrayBuffer) {
+    this.buf = new Uint8Array(arrayBuffer);
+    this.view = new DataView(arrayBuffer);
+    this.header = {};
+    this.gd3 = null;
+    this.events = []; // { sampleOffset, type, ...data }
+    this.totalSamples = 0;
+    this.loopSampleOffset = -1;
+    this._parse();
+  }
+
+  _readU32(off) { return this.view.getUint32(off, true); }
+  _readU16(off) { return this.view.getUint16(off, true); }
+
+  _magic(off) {
+    return String.fromCharCode(this.buf[off], this.buf[off + 1], this.buf[off + 2], this.buf[off + 3]);
+  }
+
+  _parse() {
+    if (this._magic(0) !== 'Vgm ') {
+      throw new Error('VGMファイルではありません (シグネチャ不一致)');
+    }
+    const h = this.header;
+    h.eofOffset = this._readU32(0x04);
+    h.version = this._readU32(0x08);
+    h.gd3Offset = this._readU32(0x14);
+    h.totalSamples = this._readU32(0x18);
+    h.loopOffset = this._readU32(0x1c);
+    h.loopSamples = this._readU32(0x20);
+
+    h.ym2151Clock = 0;
+    h.msm6258Clock = 0;
+    h.msm6258Flags = 0;
+    h.dataOffset = 0x40;
+
+    if (h.version >= 0x150) {
+      const dataOff = this._readU32(0x34);
+      h.dataOffset = dataOff !== 0 ? dataOff + 0x34 : 0x40;
+    }
+    // YM2151 (X68000 FM): クロック 0x30
+    if (h.version >= 0x110 && h.dataOffset >= 0x34) h.ym2151Clock = this._readU32(0x30) & 0x3fffffff;
+
+    // OKIM6258 / MSM6258 (X68000 ADPCM): クロック 0x90, フラグ 0x94
+    //   フラグ bit0-1: 分周 (0=1024, 1=768, 2/3=512), bit2: 3bit ADPCM, bit3: 出力 12bit (0 なら 10bit)
+    if (h.version >= 0x161 && h.dataOffset >= 0x98 && this.buf.length >= 0x98) {
+      h.msm6258Clock = this._readU32(0x90) & 0x3fffffff;
+      h.msm6258Flags = this.buf[0x94];
+    }
+
+    this.totalSamples = h.totalSamples;
+    this.loopByteOffset = h.loopOffset ? h.loopOffset + 0x1c : -1;
+
+    if (h.gd3Offset) {
+      this._parseGD3(h.gd3Offset + 0x14);
+    }
+
+    this._parseCommands();
+  }
+
+  _parseGD3(off) {
+    try {
+      if (this._magic(off) !== 'Gd3 ') return;
+      let p = off + 12;
+      const strs = [];
+      let cur = [];
+      while (p < this.buf.length - 1) {
+        const code = this._readU16(p);
+        p += 2;
+        if (code === 0) {
+          strs.push(cur.join(''));
+          cur = [];
+          if (strs.length >= 11) break;
+        } else {
+          cur.push(String.fromCharCode(code));
+        }
+      }
+      this.gd3 = {
+        trackNameEn: strs[0] || '',
+        trackNameJp: strs[1] || '',
+        gameNameEn: strs[2] || '',
+        gameNameJp: strs[3] || '',
+        systemNameEn: strs[4] || '',
+        systemNameJp: strs[5] || '',
+        authorEn: strs[6] || '',
+        authorJp: strs[7] || '',
+        releaseDate: strs[8] || '',
+        vgmBy: strs[9] || '',
+        notes: strs[10] || '',
+      };
+    } catch (e) {
+      this.gd3 = null;
+    }
+  }
+
+  _parseCommands() {
+    const buf = this.buf;
+    const events = this.events;
+    let p = this.header.dataOffset;
+    const end = this.header.gd3Offset ? Math.min(buf.length, this.header.gd3Offset + 0x14) : buf.length;
+    let sampleOffset = 0;
+    const loopStartByte = this.loopByteOffset;
+
+    const MSM_CHIP = 0x17;                           // DAC ストリームのチップ種別: OKIM6258
+    let msmBank = new Uint8Array(0);                 // ADPCM データバンク (データブロック type 0x04)
+    const msmBlocks = [];
+    const streams = {};
+    let usedStreams = false;
+
+    // 待ち時間を進める。動作中の DAC ストリームがあれば、その間の書き込みイベントを生成する
+    const advance = (n) => {
+      const target = sampleOffset + n;
+      for (const id in streams) {
+        const s = streams[id];
+        if (!s.active || s.freq <= 0) continue;
+        const interval = 44100 / s.freq;
+        let guard = 0;
+        while (s.active && s.nextT < target && guard++ < 4000000) {
+          if (s.pos < 0 || s.pos >= msmBank.length) {
+            if (s.loop && s.len !== 0 && s.startPos < msmBank.length) { s.pos = s.startPos; s.remaining = s.len; }
+            else { s.active = false; break; }
+          }
+          events.push({ sampleOffset: s.nextT, type: 'msm6258', addr: s.reg & 0x7f, data: msmBank[s.pos] });
+          usedStreams = true;
+          s.pos += s.step;
+          s.nextT += interval;
+          if (s.remaining > 0 && --s.remaining === 0) {
+            if (s.loop) { s.pos = s.startPos; s.remaining = s.len; } else s.active = false;
+          }
+        }
+      }
+      sampleOffset = target;
+    };
+
+    while (p < end && p < buf.length) {
+      const cmd = buf[p];
+
+      if (loopStartByte >= 0 && p === loopStartByte) this.loopSampleOffset = sampleOffset;
+
+      if (cmd === 0x66) {
+        events.push({ sampleOffset, type: 'end' });
+        break;
+      } else if (cmd === 0x54) {                         // YM2151 (X68000 FM): aa dd
+        events.push({ sampleOffset, type: 'ym2151', addr: buf[p + 1], data: buf[p + 2] });
+        p += 3;
+      } else if (cmd === 0xb7) {                         // OKIM6258 / MSM6258 (X68000 ADPCM): aa dd
+        if (!(buf[p + 1] & 0x80)) {                      // bit7 = 2 個目のチップ (非対応なので無視)
+          events.push({ sampleOffset, type: 'msm6258', addr: buf[p + 1] & 0x7f, data: buf[p + 2] });
+        }
+        p += 3;
+      } else if (cmd === 0x61) {
+        advance(this._readU16(p + 1));
+        p += 3;
+      } else if (cmd === 0x62) {
+        advance(735);
+        p += 1;
+      } else if (cmd === 0x63) {
+        advance(882);
+        p += 1;
+      } else if (cmd >= 0x70 && cmd <= 0x8f) {           // 0x7n: 待ち n+1 / 0x8n: (YM2612 DAC) 待ち n
+        advance(cmd >= 0x80 ? (cmd & 0x0f) : (cmd & 0x0f) + 1);
+        p += 1;
+      } else if (cmd === 0x67) {                         // data block
+        const dataType = buf[p + 2];
+        const size = this._readU32(p + 3);
+        if (dataType === 0x04) {                         // OKIM6258 ADPCM データ (DAC ストリームから参照される)
+          const chunk = buf.subarray(p + 7, Math.min(buf.length, p + 7 + size));
+          const nb = new Uint8Array(msmBank.length + chunk.length);
+          nb.set(msmBank); nb.set(chunk, msmBank.length);
+          msmBlocks.push({ start: msmBank.length, len: chunk.length });
+          msmBank = nb;
+        }
+        p += 7 + size;
+      } else if (cmd === 0xe0) {                         // PCM バンクのシーク (対象外)
+        p += 5;
+      } else if (cmd === 0x68) {
+        p += 12;
+      } else if (cmd === 0x64) {
+        p += 4;
+      } else if ((cmd >= 0x30 && cmd <= 0x3f) || cmd === 0x4f || cmd === 0x50) {
+        p += 2;
+      } else if ((cmd >= 0x40 && cmd <= 0x4e) || (cmd >= 0x51 && cmd <= 0x5f) || (cmd >= 0xa0 && cmd <= 0xbf)) {
+        p += 3;                                          // 他チップのコマンドは読み飛ばす
+      } else if (cmd === 0x90) {                         // DAC ストリーム設定: ss tt pp cc
+        streams[buf[p + 1]] = {
+          chip: buf[p + 2] & 0x7f, port: buf[p + 3], reg: buf[p + 4],
+          freq: 0, active: false, step: 1, pos: 0, startPos: 0, len: -1, remaining: -1, loop: false, nextT: 0,
+        };
+        p += 5;
+      } else if (cmd === 0x91) {                         // データバンク指定: ss dd ll bb
+        const s = streams[buf[p + 1]];
+        if (s) s.step = Math.max(1, buf[p + 3]);
+        p += 5;
+      } else if (cmd === 0x92) {                         // ストリーム周波数
+        const s = streams[buf[p + 1]];
+        if (s) s.freq = this._readU32(p + 2);
+        p += 6;
+      } else if (cmd === 0x93) {                         // ストリーム開始: ss aaaaaaaa mm llllllll
+        const s = streams[buf[p + 1]];
+        if (s) {
+          const start = this._readU32(p + 2);
+          const mode = buf[p + 6];
+          const len = this._readU32(p + 7);
+          if (start !== 0xffffffff) s.pos = start;
+          s.startPos = s.pos;
+          s.loop = (mode & 0x10) !== 0;
+          const m = mode & 0x0f;
+          if (m === 1) s.len = len;
+          else if (m === 2) s.len = Math.floor(len * s.freq / 1000);
+          else if (m === 3) s.len = Math.max(0, Math.floor((msmBank.length - s.pos) / s.step));
+          else s.len = -1;
+          s.remaining = s.len;
+          s.nextT = sampleOffset;
+          s.active = (s.chip === MSM_CHIP);
+        }
+        p += 11;
+      } else if (cmd === 0x94) {                         // ストリーム停止
+        if (buf[p + 1] === 0xff) { for (const id in streams) streams[id].active = false; }
+        else if (streams[buf[p + 1]]) streams[buf[p + 1]].active = false;
+        p += 2;
+      } else if (cmd === 0x95) {                         // ブロック ID 指定で開始: ss bbbb ff
+        const s = streams[buf[p + 1]];
+        const blk = s && s.chip === MSM_CHIP ? msmBlocks[this._readU16(p + 2)] : null;
+        if (s && blk) {
+          s.pos = blk.start; s.startPos = blk.start;
+          s.len = Math.floor(blk.len / s.step);
+          s.remaining = s.len;
+          s.loop = (buf[p + 4] & 1) !== 0;
+          s.nextT = sampleOffset;
+          s.active = true;
+        }
+        p += 5;
+      } else if (cmd >= 0xc0 && cmd <= 0xdf) {
+        p += 4;
+      } else if (cmd >= 0xe0) {
+        p += 5;
+      } else {
+        p += 1;                                          // 未知コマンド(予約領域)は1バイト進める
+      }
+    }
+
+    if (events.length === 0 || events[events.length - 1].type !== 'end') {
+      events.push({ sampleOffset, type: 'end' });
+    }
+    if (usedStreams) events.sort((a, b) => a.sampleOffset - b.sampleOffset);   // 安定ソート
+  }
+}
+
+
+// =====================================================================
+//  OPN 共通テーブル
+// =====================================================================
+
+// デチューン (キーコード 0~31 × DT1 の強度 0~3) 実機値
+const DETUNE_TABLE = (() => {
+  const c1 = [0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2,2,3,3,3,4,4,4,5,5,6,6,7,8,8,8,8];
+  const c2 = [1,1,1,1,2,2,2,2,2,3,3,3,4,4,4,5,5,6,6,7,8,8,9,10,11,12,13,14,16,16,16,16];
+  const c3 = [2,2,2,2,2,3,3,3,4,4,4,5,5,6,6,7,8,8,9,10,11,12,13,14,16,17,19,20,22,22,22,22];
+  const t = [];
+  for (let k = 0; k < 32; k++) t.push([0, c1[k], c2[k], c3[k]]);
+  return t;
+})();
+
+// 対数サイン表 / 指数表 (実機と同じ 8.8 固定小数点の減衰量で計算する)
+const SIN_ATT = new Uint16Array(256);
+const POW_TAB = new Uint16Array(256);
+for (let i = 0; i < 256; i++) {
+  SIN_ATT[i] = Math.round(-Math.log2(Math.sin(((2 * i + 1) * Math.PI) / 1024)) * 256);
+  POW_TAB[i] = Math.round((Math.pow(2, (255 - i) / 256) - 1) * 1024);
+}
+
+// エンベロープ増分テーブル (レート 0~63、8ステップ分を4bitずつ)
+const EG_INC = (() => {
+  const t = [
+    0x00000000, 0x00000000, 0x10101010, 0x10101010,
+    0x10101010, 0x10101010, 0x11101110, 0x11101110,
+  ];
+  for (let i = 0; i < 10; i++) t.push(0x10101010, 0x10111010, 0x11101110, 0x11111110);
+  t.push(0x11111111, 0x21112111, 0x21212121, 0x22212221);
+  t.push(0x22222222, 0x42224222, 0x42424242, 0x44424442);
+  t.push(0x44444444, 0x84448444, 0x84848484, 0x88848884);
+  t.push(0x88888888, 0x88888888, 0x88888888, 0x88888888);
+  return new Uint32Array(t);
+})();
+
+const EG_ATT = 0, EG_DEC = 1, EG_SUS = 2, EG_REL = 3;
+const AMS_SHIFT = [8, 3, 1, 0];
+const LFO_PERIOD = [109, 78, 72, 68, 63, 45, 9, 6];          // LFO 1ステップあたりのFMサンプル数
+const PMS_CENTS = [0, 3.4, 6.7, 10, 14, 20, 40, 80];
+const OP_ORDER = [0, 2, 1, 3];                                // レジスタ上のスロット順 S1,S3,S2,S4 → op1..op4
+
+// =====================================================================
+//  高音質化 (実機互換ではない)
+//   ・FM をネイティブレートの N 倍で合成し、折り返しノイズ(エイリアシング)を除去
+//   ・サイン波/エンベロープを浮動小数点で計算 (実機の対数表の量子化ノイズを排除)
+//   ・高次ローパスで折り返しを抑えつつ、FM の耳に刺さる高域をハイシェルフで抑える
+// =====================================================================
+const HQ = {
+  fmOversample: 4,        // FM 合成のオーバーサンプリング倍率 (2~8。大きいほど高音質・高負荷)
+  fmLowpassHz: 14000,     // FM の高域カット周波数 (8次バターワース)
+  fmShelfHz: 4500,        // FM ハイシェルフの開始周波数
+  fmShelfDb: -4,          // FM ハイシェルフの量[dB] (0 で無効。負の値でキツい高音を抑える)
+  ssgLowpassHz: 15000,    // SSG の高域カット周波数
+};
+const FM_OS = Math.max(2, Math.min(8, HQ.fmOversample | 0));
+
+const SIN_N = 4096;
+const SIN_TAB = new Float64Array(SIN_N + 1);
+for (let i = 0; i <= SIN_N; i++) SIN_TAB[i] = Math.sin((2 * Math.PI * i) / SIN_N);
+
+// 減衰量 att(1 = 約0.094dB) → 振幅。ピークは実機と同じ約 ±8176
+const ENV_AMP = new Float64Array(0x400);
+for (let e = 0; e < 0x400; e++) ENV_AMP[e] = 8176 * Math.pow(2, -e / 64);
+ENV_AMP[0x3ff] = 0;
+
+const FB_SCALE = [0, 0, 0, 0, 0, 0, 0, 0];
+for (let f = 1; f < 8; f++) FB_SCALE[f] = Math.pow(2, f - 10);
+
+// ハードクリップの代わりに滑らかに飽和させる (クリップ由来の高調波を防ぐ)
+function softClip(x) {
+  const T = 6000, M = 8191;
+  if (x > T) return T + (M - T) * Math.tanh((x - T) / (M - T));
+  if (x < -T) return -T - (M - T) * Math.tanh((-x - T) / (M - T));
+  return x;
+}
+
+// Catmull-Rom 3次補間 (b→c 間を t=0..1 で補間)
+function cubic(a, b, c, d, t) {
+  return 0.5 * ((2 * b) + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t * t + (3 * b - a - 3 * c + d) * t * t * t);
+}
+
+class Biquad {
+  constructor() {
+    this.b0 = 1; this.b1 = 0; this.b2 = 0; this.a1 = 0; this.a2 = 0;
+    this.z1 = 0; this.z2 = 0;
+  }
+  setLowpass(fs, fc, q) {
+    const w0 = 2 * Math.PI * fc / fs, cs = Math.cos(w0), al = Math.sin(w0) / (2 * q);
+    const a0 = 1 + al;
+    this.b0 = (1 - cs) / 2 / a0; this.b1 = (1 - cs) / a0; this.b2 = this.b0;
+    this.a1 = -2 * cs / a0; this.a2 = (1 - al) / a0;
+  }
+  setHighShelf(fs, fc, db) {
+    const A = Math.pow(10, db / 40), w0 = 2 * Math.PI * fc / fs;
+    const cs = Math.cos(w0), sn = Math.sin(w0);
+    const beta = 2 * Math.sqrt(A) * (sn / 2) * Math.SQRT2;      // S=1
+    const a0 = (A + 1) - (A - 1) * cs + beta;
+    this.b0 = A * ((A + 1) + (A - 1) * cs + beta) / a0;
+    this.b1 = -2 * A * ((A - 1) + (A + 1) * cs) / a0;
+    this.b2 = A * ((A + 1) + (A - 1) * cs - beta) / a0;
+    this.a1 = 2 * ((A - 1) - (A + 1) * cs) / a0;
+    this.a2 = ((A + 1) - (A - 1) * cs - beta) / a0;
+  }
+  process(x) {
+    const y = this.b0 * x + this.z1;
+    this.z1 = this.b1 * x - this.a1 * y + this.z2;
+    this.z2 = this.b2 * x - this.a2 * y;
+    return y;
+  }
+}
+
+// 8次バターワース・ローパス (+ 任意のハイシェルフ)
+const BUTTER8_Q = [1, 2, 3, 4].map(k => 1 / (2 * Math.sin(((2 * k - 1) * Math.PI) / 16)));
+class OutFilter {
+  constructor() {
+    this.s0 = new Biquad(); this.s1 = new Biquad(); this.s2 = new Biquad(); this.s3 = new Biquad();
+    this.shelf = new Biquad();
+    this.useShelf = false;
+  }
+  design(fs, fcLow, shelfHz, shelfDb) {
+    this.s0.setLowpass(fs, fcLow, BUTTER8_Q[3]);
+    this.s1.setLowpass(fs, fcLow, BUTTER8_Q[2]);
+    this.s2.setLowpass(fs, fcLow, BUTTER8_Q[1]);
+    this.s3.setLowpass(fs, fcLow, BUTTER8_Q[0]);
+    this.useShelf = !!shelfDb && shelfHz > 0 && shelfHz < fs / 2;
+    if (this.useShelf) this.shelf.setHighShelf(fs, shelfHz, shelfDb);
+  }
+  process(x) {
+    x = this.s3.process(this.s2.process(this.s1.process(this.s0.process(x))));
+    return this.useShelf ? this.shelf.process(x) : x;
+  }
+}
+
+// =====================================================================
+//  FM オペレータ
+// =====================================================================
+class FMOperator {
+  constructor() {
+    this.phase = 0;          // 20bit 位相カウンタ
+    this.phaseInc = 0;
+    this.phaseStep = 0;      // オーバーサンプリング 1 ステップあたりの位相増分
+    this.fnum = 0;
+    this.block = 0;
+    this.kc = 0;
+    this.ksr = 0;
+    this.pmMul = 1;
+    this.mul2 = 1;           // MULTIPLE×2 (MUL=0 は 0.5倍 → 1)
+    this.det = 0;
+    this.tl = 127;
+    this.ks = 0;
+    this.ar = 0;
+    this.dr = 0;
+    this.sr = 0;
+    this.rr = 15;
+    this.sl = 0;
+    this.am = 0;
+    this.ssg = 0;
+    this.ssgInv = false;
+    this.state = EG_REL;
+    this.att = 0x3ff;        // 10bit 減衰量 (0=最大音量)
+    this.keyOn = false;
+  }
+
+  setFreq(fnum, block) {
+    this.fnum = fnum;
+    this.block = block;
+    const f11 = (fnum >> 10) & 1, f10 = (fnum >> 9) & 1, f9 = (fnum >> 8) & 1, f8 = (fnum >> 7) & 1;
+    const n3 = f11 ? (f10 | f9 | f8) : (f10 & f9 & f8);
+    this.kc = (block << 2) | (f11 << 1) | n3;
+    this.updateKsr();
+  }
+
+  updateKsr() {
+    this.ksr = this.kc >> (3 - this.ks);
+    this.recalc();
+  }
+
+  recalc() {
+    let fn = this.fnum;
+    if (this.pmMul !== 1) fn *= this.pmMul;                 // ビブラートは丸めずに滑らかに
+    let inc = fn * (1 << this.block) * 0.5;
+    const mag = this.det & 3;
+    if (mag) {
+      const d = DETUNE_TABLE[this.kc][mag];
+      inc += (this.det & 4) ? -d : d;
+    }
+    if (inc < 0) inc = 0;
+    this.phaseInc = inc * this.mul2 * 0.5;                  // 小数精度のまま保持 (ピッチ誤差なし)
+    this.phaseStep = this.phaseInc / FM_OS;
+  }
+
+  _rate(state) {
+    let base;
+    switch (state) {
+      case EG_ATT: base = this.ar * 2; break;
+      case EG_DEC: base = this.dr * 2; break;
+      case EG_SUS: base = this.sr * 2; break;
+      default: base = this.rr * 4 + 2; break;
+    }
+    if (base === 0) return 0;
+    const r = base + this.ksr;
+    return r > 63 ? 63 : r;
+  }
+
+  setKey(on) {
+    if (on === this.keyOn) return;
+    this.keyOn = on;
+    if (on) {
+      this.phase = 0;
+      this.state = EG_ATT;
+      this.ssgInv = (this.ssg & 8) !== 0 && (this.ssg & 4) !== 0;
+      if (this._rate(EG_ATT) >= 62) {
+        this.att = 0;
+        this.state = EG_DEC;
+      }
+    } else if (this.state !== EG_REL) {
+      this.state = EG_REL;
+      if ((this.ssg & 8) && this.ssgInv) {
+        this.att = (0x200 - this.att) & 0x3ff;
+      }
+      this.ssgInv = false;
+    }
+  }
+
+  _clockSsg() {
+    if (!(this.ssg & 8) || this.att < 0x200) return;
+    const mode = this.ssg & 7;
+    if (mode & 1) {                                   // HOLD
+      this.ssgInv = (((mode >> 2) ^ (mode >> 1)) & 1) === 1;
+      if (this.state !== EG_ATT) this.att = this.ssgInv ? 0x200 : 0x3ff;
+    } else {                                          // LOOP
+      if (mode & 2) this.ssgInv = !this.ssgInv;
+      else this.phase = 0;
+      if (this.state !== EG_ATT) {
+        if (this._rate(EG_ATT) < 62) {
+          this.state = EG_ATT;
+        } else {
+          this.att = 0;
+          this.state = EG_DEC;
+        }
+      }
+    }
+  }
+
+  // エンベロープ 1 クロック (FM 3サンプルに1回呼ばれる)
+  clockEnv(cnt) {
+    if (this.state < EG_REL) this._clockSsg();
+
+    if (this.state === EG_ATT && this.att === 0) this.state = EG_DEC;
+    if (this.state === EG_DEC) {
+      const sl = this.sl === 15 ? 0x3e0 : (this.sl << 5);
+      if (this.att >= sl) this.state = EG_SUS;
+    }
+
+    const rate = this._rate(this.state);
+    if (rate === 0) return;
+    const sh = rate >> 2;
+    let idx;
+    if (sh <= 11) {
+      const s = 11 - sh;
+      if (cnt & ((1 << s) - 1)) return;
+      idx = (cnt >> s) & 7;
+    } else {
+      idx = cnt & 7;
+    }
+    const inc = (EG_INC[rate] >>> (idx * 4)) & 15;
+    if (inc === 0) return;
+
+    if (this.state === EG_ATT) {
+      if (rate < 62) this.att += ((~this.att) * inc) >> 4;
+    } else {
+      if (!(this.ssg & 8)) this.att += inc;
+      else if (this.att < 0x200) this.att += 4 * inc;
+      if (this.att >= 0x400) this.att = 0x3ff;
+    }
+    if (this.att < 0) this.att = 0;
+  }
+
+  // 位相変調 mod (1024 = 1周期) を加えた出力 (±8176 程度, 浮動小数点)
+  calc(mod, am) {
+    let e = this.att;
+    if ((this.ssg & 8) && this.ssgInv) e = (0x200 - e) & 0x3ff;
+    if (this.am) e += am;
+    e += this.tl << 3;
+    if (e > 0x3ff) e = 0x3ff;
+    const t = this.phase * (SIN_N / 1048576) + mod * (SIN_N / 1024) + 65536;
+    const i = t | 0;
+    const f = t - i;
+    const k = i & (SIN_N - 1);
+    const a = SIN_TAB[k];
+    return (a + (SIN_TAB[k + 1] - a) * f) * ENV_AMP[e];     // 位相を補間して量子化ノイズを排除
+  }
+}
+
+// =====================================================================
+//  FM チャンネル
+// =====================================================================
+class FMChannel {
+  constructor() {
+    this.ops = [new FMOperator(), new FMOperator(), new FMOperator(), new FMOperator()];
+    this.algorithm = 0;
+    this.feedback = 0;
+    this.fnum = 0;
+    this.block = 0;
+    this.ams = 0;
+    this.pms = 0;
+    this.panLeft = true;
+    this.panRight = true;
+    this.fb0 = 0;
+    this.fb1 = 0;
+  }
+
+  render(lfoAm) {
+    const o1 = this.ops[0], o2 = this.ops[1], o3 = this.ops[2], o4 = this.ops[3];
+
+    // 完全に消音しているチャンネルは計算を省略 (負荷軽減)
+    if (o1.att >= 0x3ff && o2.att >= 0x3ff && o3.att >= 0x3ff && o4.att >= 0x3ff &&
+        o1.state === EG_REL && o2.state === EG_REL && o3.state === EG_REL && o4.state === EG_REL &&
+        !((o1.ssg | o2.ssg | o3.ssg | o4.ssg) & 8)) {
+      this.fb0 = this.fb1 = 0;
+      return 0;
+    }
+
+    const am = lfoAm >> AMS_SHIFT[this.ams];
+
+    const fbMod = this.feedback ? (this.fb0 + this.fb1) * FB_SCALE[this.feedback] : 0;
+    const v1 = o1.calc(fbMod, am);
+    this.fb0 = this.fb1;
+    this.fb1 = v1;
+
+    let out, v2, v3;
+    switch (this.algorithm) {
+      case 0:
+        v2 = o2.calc(v1 * 0.5, am);
+        v3 = o3.calc(v2 * 0.5, am);
+        out = o4.calc(v3 * 0.5, am);
+        break;
+      case 1:
+        v2 = o2.calc(0, am);
+        v3 = o3.calc((v1 + v2) * 0.5, am);
+        out = o4.calc(v3 * 0.5, am);
+        break;
+      case 2:
+        v2 = o2.calc(0, am);
+        v3 = o3.calc(v2 * 0.5, am);
+        out = o4.calc((v1 + v3) * 0.5, am);
+        break;
+      case 3:
+        v2 = o2.calc(v1 * 0.5, am);
+        v3 = o3.calc(0, am);
+        out = o4.calc((v2 + v3) * 0.5, am);
+        break;
+      case 4:
+        v2 = o2.calc(v1 * 0.5, am);
+        v3 = o3.calc(0, am);
+        out = v2 + o4.calc(v3 * 0.5, am);
+        break;
+      case 5: {
+        const m = v1 * 0.5;
+        out = o2.calc(m, am) + o3.calc(m, am) + o4.calc(m, am);
+        break;
+      }
+      case 6:
+        v2 = o2.calc(v1 * 0.5, am);
+        out = v2 + o3.calc(0, am) + o4.calc(0, am);
+        break;
+      default:
+        out = v1 + o2.calc(0, am) + o3.calc(0, am) + o4.calc(0, am);
+        break;
+    }
+
+    let p;
+    p = o1.phase + o1.phaseStep; o1.phase = p >= 1048576 ? p - 1048576 : p;
+    p = o2.phase + o2.phaseStep; o2.phase = p >= 1048576 ? p - 1048576 : p;
+    p = o3.phase + o3.phaseStep; o3.phase = p >= 1048576 ? p - 1048576 : p;
+    p = o4.phase + o4.phaseStep; o4.phase = p >= 1048576 ? p - 1048576 : p;
+
+    if (out > 6000 || out < -6000) out = softClip(out);     // ハードクリップ → ソフトクリップ
+    return out;
+  }
+}
+
+const FM_GAIN = 1.8 / 32768;     // FM 1ch 最大 ≒ 0.2
+
+// =====================================================================
+//  YM2151 (OPM / X68000 FM 音源)
+//   オペレータ/EG は OPN と同じ構造。ピッチは KC/KF/DT2 から直接計算する
+// =====================================================================
+const OPM_PMS_CENTS = [0, 5, 10, 20, 50, 100, 400, 700];   // PMS ごとの最大ビブラート幅 (cent)
+const OPM_DT2_CENTS = [0, 600, 781, 950];
+// KC=0x4A (A4) を 440Hz とした位相増分 (2^20 = 1周期 / FM 1サンプル)。クロックに依らず一定
+const OPM_BASE_INC = 440 * 64 * 1048576 / 3579545;
+
+class OPMOperator extends FMOperator {
+  constructor() {
+    super();
+    this.kc7 = 0; this.kf = 0; this.dt2 = 0;
+    this.baseInc = 0;
+    this.noise = false;
+    this.noiseBit = 1;
+  }
+
+  setPitch(kc7, kf) {
+    this.kc7 = kc7; this.kf = kf;
+    this.kc = (kc7 >> 2) & 31;            // KS / DT1 に使う 5bit キーコード
+    this._calcBase();
+    this.updateKsr();
+  }
+
+  setDt2(v) { this.dt2 = v; this._calcBase(); }
+
+  _calcBase() {
+    const n = this.kc7 & 15;
+    const s = n - (n >> 2);                // C# D D# E F F# G G# A A# B C → 0..11
+    const semi = (((this.kc7 >> 4) & 7) - 4) * 12 + (s - 8) + this.kf / 64;
+    this.baseInc = OPM_BASE_INC * Math.pow(2, semi / 12 + OPM_DT2_CENTS[this.dt2] / 1200);
+    this.recalc();
+  }
+
+  recalc() {
+    let inc = this.baseInc;
+    if (this.pmMul !== 1) inc *= this.pmMul;
+    const mag = this.det & 3;
+    if (mag) {
+      const d = DETUNE_TABLE[this.kc][mag];
+      inc += (this.det & 4) ? -d : d;
+    }
+    if (inc < 0) inc = 0;
+    this.phaseInc = inc * this.mul2 * 0.5;
+    this.phaseStep = this.phaseInc / FM_OS;
+  }
+
+  calc(mod, am) {
+    if (!this.noise) return super.calc(mod, am);
+    let e = this.att;
+    if (this.am) e += am;
+    e += this.tl << 3;
+    if (e > 0x3ff) e = 0x3ff;
+    return this.noiseBit ? ENV_AMP[e] : -ENV_AMP[e];
+  }
+}
+
+class OPMChannel extends FMChannel {
+  constructor() {
+    super();
+    this.ops = [new OPMOperator(), new OPMOperator(), new OPMOperator(), new OPMOperator()];
+    this.ams = 3;                // render() 内の AMS_SHIFT を 0 にして、AM 量はチップ側で計算して渡す
+    this.amsReg = 0;
+    this.pmsReg = 0;
+    this.kc = 0;
+    this.kf = 0;
+  }
+}
+
+class YM2151 {
+  constructor(outRate, clock) {
+    this.outRate = outRate;
+    this.clock = clock || 3579545;
+    this.channels = Array.from({ length: 8 }, () => new OPMChannel());
+    this.levels = new Float64Array(8);
+    this.tapN = 8;
+    this.tapSum = new Float64Array(8);
+    this.tapOut = new Float64Array(8);
+    this.tapFmCnt = 0;
+
+    this.fmRate = this.clock / 64;
+    this.fmHiStep = (this.fmRate * FM_OS) / outRate;
+    this.egSub = 0; this.egCnt = 0; this.osSub = 0;
+
+    // LFO
+    this.lfoTimer = 0;
+    this.lfoOverflow = 1 << 18;
+    this.lfoAdd = 16;
+    this.lfoCounter = 0;
+    this.lfoWave = 0;
+    this.pmd = 0; this.amd = 0;
+    this.lfa = 0;                // AM 量 (0~254)
+    this.lfp = 0;                // PM 波形値 (-128~127) × PMD
+    this.lfoRandAm = 0; this.lfoRandPm = 0;
+
+    // ノイズ (ch8 の C2 スロット)
+    this.noiseEn = false;
+    this.noiseStep = 0;
+    this.noiseAcc = 0;
+    this.noiseRng = 0x1ffff;
+
+    this.fmL = 0; this.fmR = 0;
+    this.fmAcc = 0;
+    this.fmPrevL = 0; this.fmPrevR = 0; this.fmCurL = 0; this.fmCurR = 0;
+    this.fmFiltL = new OutFilter();
+    this.fmFiltR = new OutFilter();
+    const nyq = outRate / 2, fmFs = this.fmRate * FM_OS;
+    this.fmFiltL.design(fmFs, Math.min(HQ.fmLowpassHz, nyq * 0.9), HQ.fmShelfHz, HQ.fmShelfDb);
+    this.fmFiltR.design(fmFs, Math.min(HQ.fmLowpassHz, nyq * 0.9), HQ.fmShelfHz, HQ.fmShelfDb);
+
+    this.dcCoef = Math.pow(0.9995, 44100 / outRate);
+    this.dcL = 0; this.dcR = 0; this.prevL = 0; this.prevR = 0;
+    this._o = [0, 0];
+    this._lfoUpdate();
+  }
+
+  write(addr, data) {
+    addr &= 0xff; data &= 0xff;
+    if (addr < 0x20) {
+      switch (addr) {
+        case 0x01:
+          if (data & 2) { this.lfoCounter = 0; this.lfoTimer = 0; this._lfoUpdate(); }
+          break;
+        case 0x08: {
+          const ops = this.channels[data & 7].ops;
+          for (let k = 0; k < 4; k++) ops[OP_ORDER[k]].setKey((data & (8 << k)) !== 0);
+          break;
+        }
+        case 0x0f: {
+          this.noiseEn = (data & 0x80) !== 0;
+          this.noiseStep = 2 / (32 - (data & 0x1f));      // クロック/(32×(32-NFRQ)) を FM レートに換算
+          this.channels[7].ops[3].noise = this.noiseEn;
+          break;
+        }
+        case 0x18: {
+          this.lfoOverflow = 1 << (18 - (data >> 4));
+          this.lfoAdd = 16 + (data & 15);
+          break;
+        }
+        case 0x19:
+          if (data & 0x80) this.pmd = data & 0x7f; else this.amd = data & 0x7f;
+          this._lfoUpdate();
+          break;
+        case 0x1b:
+          this.lfoWave = data & 3;
+          this._lfoUpdate();
+          break;
+      }
+      return;
+    }
+
+    const ch = this.channels[addr & 7];
+    if (addr < 0x40) {
+      switch (addr & 0xf8) {
+        case 0x20:
+          ch.panRight = (data & 0x80) !== 0;
+          ch.panLeft = (data & 0x40) !== 0;
+          ch.feedback = (data >> 3) & 7;
+          ch.algorithm = data & 7;
+          break;
+        case 0x28: ch.kc = data & 0x7f; this._applyPitch(ch); break;
+        case 0x30: ch.kf = data >> 2; this._applyPitch(ch); break;
+        case 0x38:
+          ch.pmsReg = (data >> 4) & 7;
+          ch.amsReg = data & 3;
+          this._updatePm();
+          break;
+      }
+      return;
+    }
+
+    const op = ch.ops[OP_ORDER[(addr >> 3) & 3]];
+    switch (addr & 0xe0) {
+      case 0x40:
+        op.det = (data >> 4) & 7;
+        op.mul2 = (data & 0x0f) ? (data & 0x0f) * 2 : 1;
+        op.recalc();
+        break;
+      case 0x60: op.tl = data & 0x7f; break;
+      case 0x80:
+        op.ks = (data >> 6) & 3;
+        op.ar = data & 0x1f;
+        op.updateKsr();
+        break;
+      case 0xa0:
+        op.am = (data >> 7) & 1;
+        op.dr = data & 0x1f;
+        break;
+      case 0xc0:
+        op.sr = data & 0x1f;
+        op.setDt2((data >> 6) & 3);
+        break;
+      case 0xe0:
+        op.sl = (data >> 4) & 0x0f;
+        op.rr = data & 0x0f;
+        break;
+    }
+  }
+
+  _applyPitch(ch) {
+    for (let i = 0; i < 4; i++) ch.ops[i].setPitch(ch.kc, ch.kf);
+  }
+
+  // LFO 波形値の更新 (AM: 0~255 / PM: -128~127)
+  _lfoUpdate() {
+    const p = (this.lfoCounter >> 4) & 0xff;
+    let am, pm;
+    switch (this.lfoWave) {
+      case 0: am = 255 - p; pm = p < 128 ? p : p - 256; break;                       // のこぎり波
+      case 1: am = p < 128 ? 255 : 0; pm = p < 128 ? 127 : -128; break;              // 矩形波
+      case 2:                                                                         // 三角波
+        am = p < 128 ? p << 1 : (255 - p) << 1;
+        pm = p < 64 ? p * 2 : p < 192 ? (128 - p) * 2 : (p - 256) * 2;
+        if (pm > 127) pm = 127; else if (pm < -128) pm = -128;
+        break;
+      default:                                                                        // ノイズ
+        this.lfoRandAm = (Math.random() * 256) | 0;
+        this.lfoRandPm = ((Math.random() * 256) | 0) - 128;
+        am = this.lfoRandAm; pm = this.lfoRandPm;
+        break;
+    }
+    this.lfa = (am * this.amd) >> 7;
+    this.lfp = pm * this.pmd / 127;
+    this._updatePm();
+  }
+
+  _updatePm() {
+    const x = this.lfp / 128;
+    for (const ch of this.channels) {
+      const mul = ch.pmsReg ? Math.pow(2, (x * OPM_PMS_CENTS[ch.pmsReg]) / 1200) : 1;
+      for (const op of ch.ops) {
+        if (op.pmMul !== mul) { op.pmMul = mul; op.recalc(); }
+      }
+    }
+  }
+
+  // ---- ネイティブレート 1 サンプルごとの内部更新 (LFO / EG / ノイズ) ----
+  _nativeTick() {
+    if (this.pmd | this.amd) {
+      if (++this.lfoTimer >= this.lfoOverflow) {
+        this.lfoTimer -= this.lfoOverflow;
+        this.lfoCounter = (this.lfoCounter + this.lfoAdd) & 0xfff;
+        this._lfoUpdate();
+      }
+    }
+    if (++this.egSub >= 3) {
+      this.egSub = 0;
+      this.egCnt = (this.egCnt + 1) & 0xfffff;
+      const cnt = this.egCnt;
+      for (const ch of this.channels) for (const op of ch.ops) op.clockEnv(cnt);
+    }
+    if (this.noiseEn) {
+      this.noiseAcc += this.noiseStep;
+      while (this.noiseAcc >= 1) {
+        this.noiseAcc -= 1;
+        const r = this.noiseRng;
+        this.noiseRng = (r >> 1) | ((((r ^ (r >> 3)) & 1) ^ 1) << 16);
+      }
+      this.channels[7].ops[3].noiseBit = this.noiseRng & 1;
+    }
+  }
+
+  _tapFlush() {
+    if (this.tapFmCnt > 0) {
+      const k = FM_GAIN / this.tapFmCnt, ts = this.tapSum, to = this.tapOut;
+      for (let i = 0; i < 8; i++) { to[i] = ts[i] * k; ts[i] = 0; }
+      this.tapFmCnt = 0;
+    }
+  }
+
+  _genFMHi() {
+    if (++this.osSub >= FM_OS) { this.osSub = 0; this._nativeTick(); }
+    let l = 0, r = 0;
+    const chs = this.channels, lv = this.levels, lfa = this.lfa;
+    for (let i = 0; i < 8; i++) {
+      const ch = chs[i];
+      const s = ch.render(ch.amsReg ? (lfa << (ch.amsReg - 1)) : 0);
+      this.tapSum[i] += s;
+      const a = s < 0 ? -s : s;
+      lv[i] = a > lv[i] ? a : lv[i] * 0.99998;
+      if (ch.panLeft) l += s;
+      if (ch.panRight) r += s;
+    }
+    this.fmL = l;
+    this.fmR = r;
+    this.tapFmCnt++;
+  }
+
+  renderSample() {
+    this.fmAcc += this.fmHiStep;
+    while (this.fmAcc >= 1) {
+      this.fmAcc -= 1;
+      this._genFMHi();
+      this.fmPrevL = this.fmCurL; this.fmPrevR = this.fmCurR;
+      this.fmCurL = this.fmFiltL.process(this.fmL);
+      this.fmCurR = this.fmFiltR.process(this.fmR);
+    }
+    this._tapFlush();
+    const ft = this.fmAcc;
+    const mixL = (this.fmPrevL + (this.fmCurL - this.fmPrevL) * ft) * FM_GAIN;
+    const mixR = (this.fmPrevR + (this.fmCurR - this.fmPrevR) * ft) * FM_GAIN;
+    const k = this.dcCoef;
+    const oL = mixL - this.prevL + k * this.dcL;
+    const oR = mixR - this.prevR + k * this.dcR;
+    this.prevL = mixL; this.prevR = mixR;
+    this.dcL = oL; this.dcR = oR;
+    const o = this._o;
+    o[0] = oL; o[1] = oR;
+    return o;
+  }
+}
+
+// =====================================================================
+//  MSM6258 / OKIM6258 (X68000 の ADPCM = PCM 音源)
+//   4bit OKI ADPCM → 12bit PCM。サンプリング周波数 = クロック / 分周 (X68000: 3.9k/5.2k/7.8k/10.4k/15.6kHz)
+//   データは 1 バイト = 2 サンプル (下位ニブルが先)
+// =====================================================================
+const MSM_INDEX_SHIFT = [-1, -1, -1, -1, 2, 4, 6, 8];
+const MSM_DIFF = (() => {
+  const t = new Int16Array(49 * 16);
+  for (let st = 0; st < 49; st++) {
+    const sv = Math.floor(16 * Math.pow(1.1, st));
+    for (let n = 0; n < 16; n++) {
+      const d = (sv >> 3) + ((n & 1) ? (sv >> 2) : 0) + ((n & 2) ? (sv >> 1) : 0) + ((n & 4) ? sv : 0);
+      t[st * 16 + n] = (n & 8) ? -d : d;
+    }
+  }
+  return t;
+})();
+const MSM_DIVIDERS = [1024, 768, 512, 512];
+const MSM_GAIN = 1.8 / 32768;                       // フルスケール(±32768) ≒ ±0.3 (FM とのバランス用。ピーク余裕を確保)
+const MSM_FIFO = 1024;
+
+class MSM6258 {
+  constructor(outRate, clock, flags) {
+    this.outRate = outRate;
+    this.clock = clock || 8000000;
+    flags = flags | 0;
+    this.divIdx = flags & 3;
+    this.out12 = !!(flags & 8);                     // false: 10bit 出力 (X68000 実機)
+    this.clockBytes = [this.clock & 255, (this.clock >> 8) & 255, (this.clock >> 16) & 255, (this.clock >>> 24) & 255];
+
+    this.fifo = new Uint8Array(MSM_FIFO);
+    this.fRead = 0; this.fWrite = 0; this.fCount = 0;
+    this.mute = false;                              // true の間はデータ書き込みを捨てる (シーク時の追い込み用)
+    this.playing = false;
+    this.signal = -2; this.stepIdx = 0; this.shift = 0;
+    this.panL = true; this.panR = true;
+
+    this.prev = 0; this.cur = 0; this.acc = 0;
+    this.filtL = [new Biquad(), new Biquad()];
+    this.filtR = [new Biquad(), new Biquad()];
+    this.dcCoef = Math.pow(0.9995, 44100 / outRate);
+    this.dcL = 0; this.dcR = 0; this.dprevL = 0; this.dprevR = 0;
+    this.level = 0;                                 // 表示用 (0~1)
+    this.tapOut = new Float64Array(1);
+    this._o = [0, 0];
+    this._updateRate();
+  }
+
+  _updateRate() {
+    this.chipRate = this.clock / MSM_DIVIDERS[this.divIdx];
+    this.step = this.chipRate / this.outRate;
+    const fc = Math.min(this.chipRate * 0.45, this.outRate * 0.45);   // 補間のイメージ成分を除去 (4次バターワース)
+    const qs = [0.5412, 1.3066];
+    for (let i = 0; i < 2; i++) {
+      this.filtL[i].setLowpass(this.outRate, fc, qs[i]);
+      this.filtR[i].setLowpass(this.outRate, fc, qs[i]);
+    }
+  }
+
+  write(addr, data) {
+    data &= 0xff;
+    switch (addr & 0x7f) {
+      case 0x00:                                    // コマンド: bit0=停止, bit1=再生開始
+        if (data & 1) this.playing = false;
+        else if (data & 2) {
+          if (!this.playing) { this.playing = true; this.signal = -2; this.stepIdx = 0; this.shift = 0; }
+        }
+        break;
+      case 0x01:                                    // ADPCM データ
+        if (!this.mute && this.fCount < MSM_FIFO) {
+          this.fifo[this.fWrite] = data;
+          this.fWrite = (this.fWrite + 1) & (MSM_FIFO - 1);
+          this.fCount++;
+        }
+        break;
+      case 0x02:                                    // パン (X68000 PPI): bit0=左ミュート, bit1=右ミュート
+        this.panL = !(data & 1);
+        this.panR = !(data & 2);
+        break;
+      case 0x08:                                    // 分周設定
+        this.divIdx = data & 3;
+        this._updateRate();
+        break;
+      case 0x09: case 0x0a: case 0x0b: case 0x0c: { // マスタークロック (下位バイトから、0x0c で確定)
+        this.clockBytes[(addr & 0x7f) - 9] = data;
+        if ((addr & 0x7f) === 0x0c) {
+          const c = (this.clockBytes[0] | (this.clockBytes[1] << 8) | (this.clockBytes[2] << 16) | (this.clockBytes[3] << 24)) >>> 0;
+          if (c) { this.clock = c; this._updateRate(); }
+        }
+        break;
+      }
+      default: break;
+    }
+  }
+
+  // ADPCM チップ 1 サンプル分を進める (戻り値: ±32768 のリニア PCM)
+  _tick() {
+    if (!this.playing) return 0;
+    if (this.fCount > 0) {
+      const nib = (this.fifo[this.fRead] >> this.shift) & 15;
+      this.shift ^= 4;
+      if (this.shift === 0) { this.fRead = (this.fRead + 1) & (MSM_FIFO - 1); this.fCount--; }
+      let sg = this.signal + MSM_DIFF[this.stepIdx * 16 + nib];
+      this.signal = sg > 2047 ? 2047 : sg < -2048 ? -2048 : sg;
+      let st = this.stepIdx + MSM_INDEX_SHIFT[nib & 7];
+      this.stepIdx = st > 48 ? 48 : st < 0 ? 0 : st;
+    }
+    return this.out12 ? (this.signal << 4) : ((this.signal & ~3) << 4);
+  }
+
+  renderSample() {
+    this.acc += this.step;
+    while (this.acc >= 1) {
+      this.acc -= 1;
+      this.prev = this.cur;
+      this.cur = this._tick();
+    }
+    const v = this.prev + (this.cur - this.prev) * this.acc;      // 線形補間
+    this.tapOut[0] = v * MSM_GAIN;
+    const a = v < 0 ? -v : v;
+    const lv = a / 32768;
+    this.level = lv > this.level ? lv : this.level * 0.99998;
+
+    let l = this.panL ? v : 0, r = this.panR ? v : 0;
+    l = this.filtL[1].process(this.filtL[0].process(l)) * MSM_GAIN;
+    r = this.filtR[1].process(this.filtR[0].process(r)) * MSM_GAIN;
+    const k = this.dcCoef;
+    const oL = l - this.dprevL + k * this.dcL;
+    const oR = r - this.dprevR + k * this.dcR;
+    this.dprevL = l; this.dprevR = r;
+    this.dcL = oL; this.dcR = oR;
+    const o = this._o;
+    o[0] = oL; o[1] = oR;
+    return o;
+  }
+}
+
+// =====================================================================
+//  メインスレッド用 VGM プレイヤー (ScriptProcessor) — X68000: YM2151 + MSM6258
+// =====================================================================
+class VGMPlayer {
+  constructor(audioCtx, vgmSampleRate = 44100) {
+    this.audioCtx = audioCtx;
+    this.vgmRate = vgmSampleRate;
+    this.chip2151 = null;
+    this.chipMsm = null;
+    this.cfg = null;
+    this.events = [];
+    this.eventIndex = 0;
+    this.totalSamples = 0;
+    this.loopSampleOffset = -1;
+    this.currentSample = 0;
+    this.playing = false;
+    this.loopEnabled = true;
+    this.ended = false;
+
+    this.outRate = audioCtx.sampleRate;                      // チップはデバイスレートで直接合成する
+    this.vgmPerOut = this.vgmRate / this.outRate;            // 出力1サンプルで進む VGM サンプル数
+    this._posCounter = 0;
+
+    this.onPosition = null;
+    this.onEnded = null;
+    this.onLooped = null;
+
+    this._scope = new Float32Array(2048);                    // ビジュアライザ用のオシロ波形 (リングバッファ)
+    this._scopeIdx = 0;
+
+    // チャンネル別オシロ用リングバッファ
+    this.TAP_LEN = 1 << 16;
+    this.tapCh = []; this.tapRing = []; this.tapPos = 0; this.tapVersion = 0;
+
+    this.node = this.audioCtx.createScriptProcessor(8192, 0, 2);
+    this.node.onaudioprocess = (e) => this._process(e);
+  }
+
+  connect(destination) { this.node.connect(destination); }
+  disconnect() { try { this.node.disconnect(); } catch (e) { /* ignore */ } }
+
+  _createChips() {
+    const c = this.cfg;
+    this.chip2151 = c.ym2151Clock ? new YM2151(this.outRate, c.ym2151Clock) : null;
+    this.chipMsm = c.msm6258Clock ? new MSM6258(this.outRate, c.msm6258Clock, c.msm6258Flags) : null;
+    this._buildTaps();
+  }
+
+  _buildTaps() {
+    const list = [];
+    if (this.chip2151) for (let i = 0; i < 8; i++) list.push({ src: this.chip2151, idx: i, label: `[YM2151] FM ${i + 1}` });
+    if (this.chipMsm) list.push({ src: this.chipMsm, idx: 0, label: '[MSM6258] ADPCM' });
+    this.tapCh = list;
+    this.tapRing = list.map(() => new Float32Array(this.TAP_LEN));
+    this.tapVersion++;
+  }
+
+  _pushTaps() {
+    const p = this.tapPos & (this.TAP_LEN - 1), ch = this.tapCh, ring = this.tapRing;
+    for (let k = 0; k < ch.length; k++) ring[k][p] = ch[k].src.tapOut[ch[k].idx];
+    this.tapPos++;
+  }
+
+  // ch k の「最新から back サンプル前」までの len サンプルを古い順で out に書く
+  readTap(k, back, len, out) {
+    const ring = this.tapRing[k], m = this.TAP_LEN - 1;
+    let start = this.tapPos - back - len;
+    for (let i = 0; i < len; i++) out[i] = ring[(start + i) & m];
+    return out;
+  }
+
+  // 最新のオシロ波形を時系列順に out へ書き出す
+  getScope(out) {
+    const n = this._scope.length, idx = this._scopeIdx;
+    for (let i = 0; i < out.length && i < n; i++) out[i] = this._scope[(idx + n - out.length + i) & (n - 1)];
+    return out;
+  }
+
+  load(vgmParser) {
+    this.events = vgmParser.events;
+    this.totalSamples = vgmParser.totalSamples;
+    this.loopSampleOffset = vgmParser.loopSampleOffset;
+    this.eventIndex = 0;
+    this.currentSample = 0;
+
+    const h = vgmParser.header;
+    let c2151 = h.ym2151Clock, cMsm = h.msm6258Clock;
+    const has = (t) => this.events.some(e => e.type === t);
+    if (!c2151 && has('ym2151')) c2151 = 4000000;            // ヘッダにクロックが無い場合はイベント種別から判断 (X68000 標準 4MHz)
+    if (!cMsm && has('msm6258')) cMsm = 8000000;             // X68000 標準 (8MHz)
+    this.cfg = { ym2151Clock: c2151, msm6258Clock: cMsm, msm6258Flags: h.msm6258Flags | 0 };
+    this._createChips();
+    this.ended = false;
+    this.playing = false;
+  }
+
+  play() { this.playing = true; }
+  pause() { this.playing = false; }
+
+  stop() {
+    this.playing = false;
+    this.currentSample = 0;
+    this.eventIndex = 0;
+    this._createChips();
+  }
+
+  _dispatch(ev) {
+    if (ev.type === 'ym2151') {
+      if (this.chip2151) this.chip2151.write(ev.addr, ev.data);
+    } else if (ev.type === 'msm6258') {
+      if (this.chipMsm) this.chipMsm.write(ev.addr, ev.data);
+    }
+  }
+
+  seekSample(targetSample) {
+    this._createChips();
+    if (this.chipMsm) this.chipMsm.mute = true;              // シーク中の ADPCM データは FIFO に溜めない
+    let i = 0;
+    while (i < this.events.length && this.events[i].sampleOffset <= targetSample) {
+      this._dispatch(this.events[i]);
+      i++;
+    }
+    if (this.chipMsm) this.chipMsm.mute = false;
+    this.eventIndex = i;
+    this.currentSample = targetSample;
+  }
+
+  setLoop(enabled) { this.loopEnabled = enabled; }
+
+  _renderChips() {
+    let l = 0, r = 0;
+    if (this.chip2151) { const s = this.chip2151.renderSample(); l += s[0]; r += s[1]; }
+    if (this.chipMsm) { const s = this.chipMsm.renderSample(); l += s[0]; r += s[1]; }
+    return [l, r];
+  }
+
+  // 出力 1 サンプル分: 到達したイベントを反映 → チップ合成 → 時間を進める
+  _renderOneOut() {
+    while (this.eventIndex < this.events.length && this.events[this.eventIndex].sampleOffset <= this.currentSample) {
+      const ev = this.events[this.eventIndex];
+      if (ev.type === 'end') {
+        if (this.loopEnabled && this.loopSampleOffset >= 0) {
+          this.currentSample = this.loopSampleOffset;
+          let li = 0;
+          while (li < this.events.length && this.events[li].sampleOffset < this.loopSampleOffset) li++;
+          this.eventIndex = li;
+          if (this.onLooped) this.onLooped();
+          continue;
+        }
+        this.ended = true;
+        this.playing = false;
+        if (this.onEnded) this.onEnded();
+        return null;
+      }
+      this._dispatch(ev);
+      this.eventIndex++;
+    }
+    const sample = this._renderChips();
+    this.currentSample += this.vgmPerOut;
+    return sample;
+  }
+
+  _process(e) {
+    const left = e.outputBuffer.getChannelData(0);
+    const right = e.outputBuffer.getChannelData(1);
+
+    for (let i = 0; i < left.length; i++) {
+      if (!this.playing || this.ended) {
+        left[i] = 0;
+        right[i] = 0;
+        continue;
+      }
+      const s = this._renderOneOut();
+      if (!s) { left[i] = 0; right[i] = 0; continue; }
+      left[i] = softOut(s[0]);
+      right[i] = softOut(s[1]);
+      this._scope[this._scopeIdx] = (left[i] + right[i]) * 0.5;
+      this._scopeIdx = (this._scopeIdx + 1) & 2047;
+      this._pushTaps();
+    }
+
+    this._posCounter += left.length;
+    if (this._posCounter > 4096) {
+      this._posCounter = 0;
+      if (this.onPosition) {
+        this.onPosition({ sample: Math.floor(this.currentSample), total: this.totalSamples });
+      }
+    }
+  }
+}
+
+// 出力のハードクリップを避ける (0.85 以上を滑らかに飽和)
+function softOut(x) {
+  const T = 0.85;
+  if (x > T) return T + (1 - T) * Math.tanh((x - T) / (1 - T));
+  if (x < -T) return -T - (1 - T) * Math.tanh((-x - T) / (1 - T));
+  return x;
+}
+
+if (typeof module !== 'undefined') {
+  module.exports = { VGMParser, YM2151, MSM6258, VGMPlayer };
+}
+
+</script>
+<script>
+'use strict';
+
+let viewMode = 'main';   // 'main' = メーター, 'scope' = オシロスコープ
+
+// =====================================================================
+//  X68000 (YM2151 + MSM6258) 用ビジュアライザ
+//   チャンネルごとのレベルメーターとオシロスコープを同じキャンバスに描画する
+// =====================================================================
+class ChipVisualizer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.active = false;
+    this.player = null;
+    this.parser = null;
+    this.title = ''; this.sub = ''; this.info = '';
+    this.bars = [];                           // { label, color, get() }
+    this.disp = [];
+    this.scope = new Float32Array(1024);
+    this.theme = 0;
+    this.themes = [
+      { bg: '#0b0f14', fg: '#d6dde6', dim: '#5b6675', grid: '#1b2430', opm: '#ff9d2e', pcm: '#e86bff' },
+      { bg: '#000000', fg: '#ffffff', dim: '#777777', grid: '#222222', opm: '#ff5555', pcm: '#ffff55' },
+      { bg: '#14101f', fg: '#e8e0ff', dim: '#7a6f99', grid: '#2a2140', opm: '#ff7ad9', pcm: '#5ef0c0' },
+    ];
+    canvas.addEventListener('click', () => { if (this.active) this.theme = (this.theme + 1) % this.themes.length; });
+    this._loop = this._loop.bind(this);
+    requestAnimationFrame(this._loop);
+  }
+
+  detach() { this.active = false; this.player = null; }
+
+  attach(player, parser, filename) {
+    this.player = player;
+    this.parser = parser;
+    const g = parser.gd3;
+    this.title = (g && (g.trackNameEn || g.trackNameJp)) || filename.replace(/\.[^.]+$/, '');
+    this.sub = g ? [g.gameNameEn || g.gameNameJp, g.systemNameEn || g.systemNameJp].filter(Boolean).join('  /  ') : '';
+    this.author = (g && (g.authorEn || g.authorJp)) || '';
+    const infos = [];
+    this.bars = [];
+    const c2151 = player.chip2151, msm = player.chipMsm;
+    if (c2151) {
+      infos.push(`YM2151 ${(c2151.clock / 1e6).toFixed(4)}MHz`);
+      for (let i = 0; i < 8; i++) this.bars.push({ label: 'FM' + (i + 1), chip: 'opm', get: () => c2151.levels[i] / 8176 });
+    }
+    if (msm) {
+      infos.push(`MSM6258 ${(msm.clock / 1e6).toFixed(4)}MHz`);
+      this.bars.push({ label: 'ADPCM', chip: 'pcm', get: () => msm.level });
+    }
+    this.info = infos.join('  +  ');
+    this.disp = new Array(this.bars.length).fill(0);
+    this.active = true;
+  }
+
+  _fmtTime(samples) {
+    const s = Math.max(0, Math.floor(samples / 44100));
+    return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+  }
+
+  _text(str, x, y, color, size, align) {
+    const c = this.ctx;
+    c.font = `${size}px "MS Gothic", "Osaka-Mono", "Noto Sans Mono CJK JP", monospace`;
+    c.fillStyle = color;
+    c.textAlign = align || 'left';
+    c.textBaseline = 'alphabetic';
+    c.fillText(str, x, y);
+  }
+
+  _loop() {
+    requestAnimationFrame(this._loop);
+    if (!this.active || !this.player) return;
+    const c = this.ctx, W = this.canvas.width, H = this.canvas.height;
+    const th = this.themes[this.theme];
+    const pl = this.player;
+
+    c.fillStyle = th.bg;
+    c.fillRect(0, 0, W, H);
+
+    // ---- ヘッダ ----
+    this._text(this.title.slice(0, 44), 20, 36, th.fg, 22);
+    if (this.sub) this._text(this.sub.slice(0, 60), 20, 62, th.dim, 15);
+    if (this.author) this._text(this.author.slice(0, 60), 20, 82, th.dim, 15);
+    this._text(this.info, 20, 108, th.dim, 14);
+    const pos = Math.min(pl.currentSample, this.parser.totalSamples || pl.currentSample);
+    this._text(`${this._fmtTime(pos)} / ${this._fmtTime(this.parser.totalSamples)}`, W - 20, 36, th.fg, 20, 'right');
+    this._text(pl.ended ? 'END' : pl.playing ? (pl.loopEnabled ? 'PLAY  LOOP' : 'PLAY') : 'PAUSE', W - 20, 62, th.dim, 15, 'right');
+
+    // ---- レベルメーター ----
+    const n = this.bars.length;
+    const top = 126, bottom = 282, segs = 20;
+    const gap = 6;
+    const barW = Math.max(14, Math.min(44, Math.floor((W - 40 - gap * (n - 1)) / Math.max(1, n))));
+    const total = n * barW + (n - 1) * gap;
+    let x = Math.floor((W - total) / 2);
+    const segH = (bottom - top) / segs;
+    for (let i = 0; i < n; i++) {
+      const b = this.bars[i];
+      let v = Math.sqrt(Math.min(1, Math.max(0, b.get())));
+      this.disp[i] = v > this.disp[i] ? v : this.disp[i] * 0.9;
+      const lit = Math.round(this.disp[i] * segs);
+      const col = th[b.chip];
+      for (let s = 0; s < segs; s++) {
+        const y = bottom - (s + 1) * segH + 1;
+        c.globalAlpha = s < lit ? (s > segs - 4 ? 1 : 0.9) : 0.14;
+        c.fillStyle = col;
+        c.fillRect(x, y, barW, segH - 2);
+      }
+      c.globalAlpha = 1;
+      this._text(b.label, x + barW / 2, bottom + 18, th.dim, barW < 30 ? 10 : 12, 'center');
+      x += barW + gap;
+    }
+
+    // ---- オシロスコープ ----
+    const sy = 322, sh = 64, sx = 20, sw = W - 40;
+    c.strokeStyle = th.grid;
+    c.lineWidth = 1;
+    c.strokeRect(sx + 0.5, sy + 0.5, sw, sh);
+    c.beginPath(); c.moveTo(sx, sy + sh / 2 + 0.5); c.lineTo(sx + sw, sy + sh / 2 + 0.5); c.stroke();
+    const buf = pl.getScope(this.scope);
+    let start = 0;                                     // 立ち上がりのゼロクロスから描いて波形を安定させる
+    for (let i = 1; i < 512; i++) { if (buf[i - 1] < 0 && buf[i] >= 0) { start = i; break; } }
+    c.beginPath();
+    c.strokeStyle = th[this.bars.length ? this.bars[0].chip : 'opm'];
+    c.lineWidth = 1.5;
+    const len = 512;
+    for (let i = 0; i < len; i++) {
+      const px = sx + (i / (len - 1)) * sw;
+      const v = Math.max(-1, Math.min(1, buf[start + i] * 2.5));
+      const py = sy + sh / 2 - v * (sh / 2 - 3);
+      if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
+    }
+    c.stroke();
+    this._text('クリック: 配色切替', W - 20, H - 6, th.dim, 11, 'right');
+  }
+}
+class CorrScopeVisualizer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.player = null; this.ver = -1;
+    this.chs = [];
+    this.winMs = 40;        // 描画幅 (corrscope の render/trigger 幅)
+    this.amp = 1;
+    this.normalize = true;
+    // トリガ設定 (corrscope の既定値を参考)
+    this.cfg = { diameter: 0.75, bufResp: 0.5, bufFalloff: 0.5, slopeWidth: 0.14,
+                 slopeStrength: 0.5, lagPrevention: 0.25 };
+    this._loop = this._loop.bind(this);
+    requestAnimationFrame(this._loop);
+  }
+
+  attach(player) { this.player = player; this.ver = -1; }
+
+  _rebuild() {
+    const pl = this.player;
+    this.ver = pl.tapVersion;
+    this.chs = pl.tapCh.map(c => ({ label: c.label, buf: null, bufN: 0, peak: 0, tmp: null }));
+    const n = this.chs.length;
+    if (n <= 2) this.cols = 1; else if (n <= 4) this.cols = 2; else if (n <= 9) this.cols = 3;
+    else if (n <= 16) this.cols = 4; else this.cols = 5;
+    this.rows = Math.max(1, Math.ceil(n / this.cols));
+  }
+
+  // d[start .. start+W*S) を S 個ずつ平均して W 点に (mean を引く)
+  _extract(d, start, W, S, mean, out) {
+    for (let j = 0; j < W; j++) {
+      let a = 0; const b = start + j * S;
+      for (let i = 0; i < S; i++) a += d[b + i];
+      out[j] = a / S - mean;
+    }
+  }
+
+  // 戻り値: 窓の中心位置 (d 内のインデックス)。d は長さ 2N、既定中心は N
+  _trigger(st, d, N, S) {
+    const cfg = this.cfg, half = N >> 1;
+    let mean = 0;
+    for (let i = half; i < half + N; i++) mean += d[i];
+    mean /= N;
+    const n = Math.floor(N / S), Ls = Math.floor((2 * N) / S);
+    if (!st.ds || st.ds.length !== Ls) st.ds = new Float32Array(Ls);
+    const ds = st.ds;
+    this._extract(d, 0, Ls, S, mean, ds);
+    // 無音ならトリガしない
+    let e2 = 0;
+    for (let j = (n >> 1); j < (n >> 1) + n; j++) e2 += ds[j] * ds[j];
+    const rms = Math.sqrt(e2 / n);
+    if (rms < 1e-6) return N;
+
+    const W = Math.max(8, Math.round(n * cfg.diameter));
+    if (!st.buf || st.buf.length !== W) { st.buf = null; st.bw = new Float32Array(W); st.win = new Float32Array(W); st.cur = new Float32Array(W);
+      const c = (W - 1) / 2;
+      for (let j = 0; j < W; j++) { const x = (j - c) / (c || 1); st.win[j] = Math.exp(-cfg.bufFalloff * 3 * x * x); } }
+    const hasBuf = !!st.buf;
+    let bufRms = 1;
+    if (hasBuf) {
+      let be = 0;
+      for (let j = 0; j < W; j++) { const v = st.buf[j] * st.win[j]; st.bw[j] = v; be += v * v; }
+      bufRms = Math.sqrt(be / W) || 1;
+    }
+    const rad = Math.max(1, (n >> 1) - 1);
+    const kk = Math.max(1, Math.round(cfg.slopeWidth * n));
+    // 累積和 (エッジ評価用)
+    if (!st.cs || st.cs.length !== Ls + 1) st.cs = new Float64Array(Ls + 1);
+    const cs = st.cs; cs[0] = 0;
+    for (let j = 0; j < Ls; j++) cs[j + 1] = cs[j] + ds[j];
+    let bestS = 0, bestScore = -1e9;
+    for (let s = -rad; s <= rad; s++) {
+      const p = n + s;                       // 窓中心 (ds 内)
+      const ws = p - (W >> 1);
+      let corr = 0;
+      if (hasBuf) {
+        const bw = st.bw;
+        for (let j = 0; j < W; j++) corr += ds[ws + j] * bw[j];
+        corr /= (W * rms * bufRms);
+      }
+      const after = cs[Math.min(Ls, p + kk)] - cs[p], before = cs[p] - cs[Math.max(0, p - kk)];
+      const edge = (after - before) / (2 * kk * rms);
+      const zc = -Math.abs(ds[p]) / rms * 0.3;
+      let score = (hasBuf ? corr : 0) + cfg.slopeStrength * (edge + zc) * (hasBuf ? 1 : 2);
+      score -= cfg.lagPrevention * Math.abs(s) / rad;
+      if (score > bestScore) { bestScore = score; bestS = s; }
+    }
+    // フル解像度で微調整 (±S)
+    let bestC = N + bestS * S;
+    if (S > 1) {
+      const kF = kk * S, cur = st.cur;
+      let bf = -1e9, bc = bestC;
+      for (let f = -(S - 1); f <= S - 1; f++) {
+        const c = N + bestS * S + f;
+        let after = 0, before = 0;
+        for (let i = 0; i < kF; i++) { after += d[c + i] - mean; before += d[c - 1 - i] - mean; }
+        const edge = (after - before) / (2 * kF * rms);
+        let score = cfg.slopeStrength * (edge - Math.abs(d[c] - mean) / rms * 0.3) * (hasBuf ? 1 : 2);
+        if (hasBuf) {
+          this._extract(d, c - ((W * S) >> 1), W, S, mean, cur);
+          let corr = 0;
+          for (let j = 0; j < W; j++) corr += cur[j] * st.bw[j];
+          score += corr / (W * rms * bufRms);
+        }
+        if (score > bf) { bf = score; bc = c; }
+      }
+      bestC = bc;
+    }
+    // バッファ更新 (今回の整列済み波形へ近づける)
+    this._extract(d, bestC - ((W * S) >> 1), W, S, mean, st.cur);
+    if (!st.buf) st.buf = Float32Array.from(st.cur);
+    else { const r = cfg.bufResp; for (let j = 0; j < W; j++) st.buf[j] += (st.cur[j] - st.buf[j]) * r; }
+    return bestC;
+  }
+
+  _loop() {
+    requestAnimationFrame(this._loop);
+    if (viewMode !== 'scope') return;
+    const c = this.ctx, W = this.canvas.width, H = this.canvas.height;
+    c.fillStyle = '#000'; c.fillRect(0, 0, W, H);
+    const pl = this.player;
+    if (!pl || !pl.tapCh.length) {
+      c.fillStyle = '#888'; c.font = `${Math.round(H / 30)}px sans-serif`; c.textAlign = 'center';
+      c.fillText('VGM を読み込むと波形が表示されます', W / 2, H / 2);
+      return;
+    }
+    if (this.ver !== pl.tapVersion) this._rebuild();
+    const sr = pl.outRate, ac = pl.audioCtx;
+    const N = Math.max(256, Math.round(this.winMs * sr / 1000)), L = 2 * N;
+    const S = Math.max(1, Math.round(N / 300));
+    const lat = 8192 / sr + (ac.outputLatency || ac.baseLatency || 0);
+    const back = Math.max(0, Math.min(pl.TAP_LEN - L - 16, Math.round(lat * sr) - N));
+    if (!this._d || this._d.length !== L) this._d = new Float32Array(L);
+    const d = this._d, n = this.chs.length;
+    const cols = this.cols, rows = this.rows, cw = W / cols, ch = H / rows;
+    const dpr = W / 640;
+    for (let k = 0; k < n; k++) {
+      const st = this.chs[k];
+      const col = Math.floor(k / rows), row = k % rows;       // 縦方向に先に並べる
+      const x0 = col * cw, y0 = row * ch;
+      pl.readTap(k, back, L, d);
+      const cen = this._trigger(st, d, N, S);
+      const s0 = cen - (N >> 1);
+      let mean = 0;
+      for (let i = 0; i < N; i++) mean += d[s0 + i];
+      mean /= N;
+      let pk = 0;
+      for (let i = 0; i < N; i++) { const a = Math.abs(d[s0 + i] - mean); if (a > pk) pk = a; }
+      st.peak = Math.max(pk, st.peak * 0.985);
+      const gain = (this.normalize ? 0.92 / Math.max(st.peak, 0.01) : 0.92 / 0.25) * this.amp;
+      const cy = y0 + ch / 2, hh = ch / 2;
+      // 中央の縦線
+      c.strokeStyle = '#16233a'; c.lineWidth = 1;
+      c.beginPath(); c.moveTo(Math.round(x0 + cw / 2) + 0.5, y0); c.lineTo(Math.round(x0 + cw / 2) + 0.5, y0 + ch); c.stroke();
+      // 波形 (クリップして隣のセルへはみ出さない)
+      c.save();
+      c.beginPath(); c.rect(x0, y0, cw, ch); c.clip();
+      c.strokeStyle = '#fff'; c.lineWidth = Math.max(1.5, 1.6 * dpr); c.lineJoin = 'round';
+      c.beginPath();
+      const step = Math.max(1, Math.floor(N / (cw * 2)));
+      const px = (i) => x0 + (i / (N - 1)) * cw;
+      const py = (v) => cy - Math.max(-1.6, Math.min(1.6, (v - mean) * gain)) * hh * 0.92;
+      if (step === 1) {
+        for (let i = 0; i < N; i++) { const x = px(i), y = py(d[s0 + i]); if (i === 0) c.moveTo(x, y); else c.lineTo(x, y); }
+      } else {                                              // 密な場合は区間ごとの最小/最大を出現順に結ぶ
+        let first = true;
+        for (let i = 0; i < N; i += step) {
+          let mn = 1e9, mx = -1e9, imn = 0, imx = 0;
+          const e = Math.min(N, i + step);
+          for (let j = i; j < e; j++) { const v = d[s0 + j]; if (v < mn) { mn = v; imn = j; } if (v > mx) { mx = v; imx = j; } }
+          const a = imn < imx ? [imn, mn, imx, mx] : [imx, mx, imn, mn];
+          for (let q = 0; q < 4; q += 2) { const x = px(a[q]), y = py(a[q + 1]); if (first) { c.moveTo(x, y); first = false; } else c.lineTo(x, y); }
+        }
+      }
+      c.stroke();
+      c.restore();
+      // ラベル
+      c.fillStyle = '#fff'; c.textAlign = 'left'; c.textBaseline = 'top';
+      c.font = `${Math.round(13 * dpr)}px "DejaVu Sans", "Noto Sans", sans-serif`;
+      c.fillText(st.label, x0 + 3 * dpr, y0 + 2 * dpr);
+    }
+    // セル境界 (内側のみ)
+    c.strokeStyle = '#2b4f86'; c.lineWidth = 1;
+    for (let i = 1; i < cols; i++) { const x = Math.round(i * cw) + 0.5; c.beginPath(); c.moveTo(x, 0); c.lineTo(x, H); c.stroke(); }
+    for (let i = 1; i < rows; i++) { const y = Math.round(i * ch) + 0.5; c.beginPath(); c.moveTo(0, y); c.lineTo(W, y); c.stroke(); }
+  }
+}
+const meterVis = new ChipVisualizer(document.getElementById('meterCanvas'));
+const scopeVis = new CorrScopeVisualizer(document.getElementById('oscCanvas'));
+window.scopeVis = scopeVis;
+
+// ---- 表示切替 (メーター / オシロ) ----
+(function () {
+
+  const main = document.getElementById('meterCanvas'), osc = document.getElementById('oscCanvas');
+  const bM = document.getElementById('btnViewMain'), bS = document.getElementById('btnViewScope');
+  const ctl = document.getElementById('scopeCtl');
+  function setView(m) {
+    viewMode = m;
+    main.hidden = m === 'scope'; osc.hidden = m !== 'scope'; ctl.hidden = m !== 'scope';
+    bM.setAttribute('aria-pressed', String(m !== 'scope'));
+    bS.setAttribute('aria-pressed', String(m === 'scope'));
+  }
+
+  bM.addEventListener('click', () => setView('main'));
+  bS.addEventListener('click', () => setView('scope'));
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab' || e.ctrlKey || e.metaKey || e.altKey) return;
+    if ((e.key === 'o' || e.key === 'O') && !/INPUT|TEXTAREA/.test((e.target.tagName || ''))) setView(viewMode === 'scope' ? 'main' : 'scope');
+  });
+  const win = document.getElementById('scWin'), amp = document.getElementById('scAmp'), nm = document.getElementById('scNorm');
+scopeVis.winMs = +win.value; document.getElementById('scWinV').textContent = win.value + 'ms';
+scopeVis.amp = +amp.value; document.getElementById('scAmpV').textContent = 'x' + amp.value;
+  win.addEventListener('input', () => { scopeVis.winMs = +win.value; document.getElementById('scWinV').textContent = win.value + 'ms'; });
+  amp.addEventListener('input', () => { scopeVis.amp = +amp.value; document.getElementById('scAmpV').textContent = 'x' + amp.value; });
+  nm.addEventListener('change', () => { scopeVis.normalize = nm.checked; });
+})();
+
+
+// ---- ファイル読み込み / 再生 ----
+const state = { audioCtx: null, player: null };
+const statusEl = document.getElementById('status');
+function setStatus(text) { statusEl.textContent = text; }
+
+async function gunzip(bytes) {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('このブラウザは.vgzの展開に対応していません(DecompressionStream非対応)');
+  }
+  const ds = new DecompressionStream('gzip');
+  const out = await new Response(new Blob([bytes]).stream().pipeThrough(ds)).arrayBuffer();
+  return new Uint8Array(out);
+}
+
+async function ensureAudio() {
+  if (!state.audioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    state.audioCtx = new Ctx({ latencyHint: 'playback' });
+  }
+  if (state.audioCtx.state === 'suspended') await state.audioCtx.resume();
+}
+
+async function loadFile(file) {
+  setStatus(`読み込み中: ${file.name}`);
+  try {
+    let bytes = new Uint8Array(await file.arrayBuffer());
+    if ((bytes[0] === 0x1f && bytes[1] === 0x8b) || /\.vgz$/i.test(file.name)) bytes = await gunzip(bytes);
+
+    const parser = new VGMParser(bytes.buffer);
+    const hd = parser.header;
+    const has = (t) => parser.events.some(e => e.type === t);
+    if (!(hd.ym2151Clock || hd.msm6258Clock || has('ym2151') || has('msm6258'))) {
+      setStatus('警告: YM2151 / MSM6258 のデータが見つかりません。無音になります。');
+    } else {
+      setStatus(`再生中: ${file.name}`);
+    }
+
+    await ensureAudio();
+    if (state.player) { state.player.pause(); state.player.disconnect(); }
+    const player = new VGMPlayer(state.audioCtx);
+    player.connect(state.audioCtx.destination);
+    player.load(parser);
+    player.play();
+    state.player = player;
+    meterVis.attach(player, parser, file.name);
+    scopeVis.attach(player);
+  } catch (err) {
+    console.error(err);
+    setStatus(`エラー: ${err.message}`);
+  }
+}
+
+document.getElementById('fileInput').addEventListener('change', (e) => {
+  const f = e.target.files[0];
+  if (f) loadFile(f);
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.code !== 'Space' || /INPUT|TEXTAREA|BUTTON/.test(e.target.tagName || '')) return;
+  const p = state.player;
+  if (!p) return;
+  e.preventDefault();
+  if (p.playing) { p.pause(); setStatus('一時停止'); } else if (!p.ended) { p.play(); setStatus('再生中'); }
+});
+
+</script>
+
+</body>
+</html>
