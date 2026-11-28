@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>X68000 VGM Player</title>
 <style>
+  #fxBar { margin-top:8px; font:13px sans-serif; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
   #viewBar { margin-top:8px; font:13px sans-serif; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   #viewBar button[aria-pressed=true] { background:#2b4f86; color:#fff; }
   #viewBar label { display:inline-flex; gap:4px; align-items:center; }
@@ -27,6 +28,11 @@
         <label>振幅 <input type="range" id="scAmp" min="0.25" max="8" step="0.25" value="0.25"><output id="scAmpV">x1</output></label>
         <label><input type="checkbox" id="scNorm" checked> 正規化</label>
       </span>
+    </div>
+    <div id="fxBar">
+      <label><input type="checkbox" id="fxOn" checked> 空間エフェクト</label>
+      <label>残響 <input type="range" id="fxRev" min="0" max="100" value="30"></label>
+      <label>広がり <input type="range" id="fxWid" min="100" max="200" value="130"></label>
     </div>
     <canvas id="meterCanvas" width="640" height="400"></canvas>
     <canvas id="oscCanvas" width="1280" height="800" hidden></canvas>
@@ -332,7 +338,7 @@ const OP_ORDER = [0, 2, 1, 3];                                // レジスタ上
 //   ・高次ローパスで折り返しを抑えつつ、FM の耳に刺さる高域をハイシェルフで抑える
 // =====================================================================
 const HQ = {
-  fmOversample: 4,        // FM 合成のオーバーサンプリング倍率 (2~8。大きいほど高音質・高負荷)
+  fmOversample: 2,        // FM 合成のオーバーサンプリング倍率 (2~8。大きいほど高音質・高負荷)
   fmLowpassHz: 14000,     // FM の高域カット周波数 (8次バターワース)
   fmShelfHz: 4500,        // FM ハイシェルフの開始周波数
   fmShelfDb: -4,          // FM ハイシェルフの量[dB] (0 で無効。負の値でキツい高音を抑える)
@@ -340,6 +346,9 @@ const HQ = {
 };
 const FM_OS = Math.max(2, Math.min(8, HQ.fmOversample | 0));
 
+// クリックノイズ対策の係数 (オーバーサンプリング後のレートでの時定数)
+const AMP_K = 1 - Math.exp(-1 / (0.00025 * 62500 * FM_OS));      // 音量(TL/EG)変化を 0.25ms で平滑化
+const DECLICK_K = Math.exp(-1 / (0.0012 * 62500 * FM_OS));       // キーオン時の波形段差を 1.2ms で減衰
 const SIN_N = 4096;
 const SIN_TAB = new Float64Array(SIN_N + 1);
 for (let i = 0; i <= SIN_N; i++) SIN_TAB[i] = Math.sin((2 * Math.PI * i) / SIN_N);
@@ -445,6 +454,7 @@ class FMOperator {
     this.state = EG_REL;
     this.att = 0x3ff;        // 10bit 減衰量 (0=最大音量)
     this.keyOn = false;
+    this.amp = 0;            // 平滑化済み振幅
   }
 
   setFreq(fnum, block) {
@@ -574,7 +584,10 @@ class FMOperator {
     const f = t - i;
     const k = i & (SIN_N - 1);
     const a = SIN_TAB[k];
-    return (a + (SIN_TAB[k + 1] - a) * f) * ENV_AMP[e];     // 位相を補間して量子化ノイズを排除
+    const tg = ENV_AMP[e];
+    this.amp += (tg - this.amp) * AMP_K;
+    if (tg === 0 && this.amp < 1e-3) this.amp = 0;
+    return (a + (SIN_TAB[k + 1] - a) * f) * this.amp;       // 位相を補間して量子化ノイズを排除
   }
 }
 
@@ -594,6 +607,7 @@ class FMChannel {
     this.panRight = true;
     this.fb0 = 0;
     this.fb1 = 0;
+    this.lastOut = 0; this.dcOff = 0; this.dcPend = false;
   }
 
   render(lfoAm) {
@@ -604,6 +618,7 @@ class FMChannel {
         o1.state === EG_REL && o2.state === EG_REL && o3.state === EG_REL && o4.state === EG_REL &&
         !((o1.ssg | o2.ssg | o3.ssg | o4.ssg) & 8)) {
       this.fb0 = this.fb1 = 0;
+      this.lastOut = 0; this.dcOff = 0;
       return 0;
     }
 
@@ -661,6 +676,12 @@ class FMChannel {
     p = o3.phase + o3.phaseStep; o3.phase = p >= 1048576 ? p - 1048576 : p;
     p = o4.phase + o4.phaseStep; o4.phase = p >= 1048576 ? p - 1048576 : p;
 
+    if (this.dcPend) { this.dcPend = false; this.dcOff = this.lastOut - out; }   // キーオンで波形が飛んだ分を補正
+    if (this.dcOff !== 0) {
+      out += this.dcOff; this.dcOff *= DECLICK_K;
+      if (this.dcOff < 1e-2 && this.dcOff > -1e-2) this.dcOff = 0;
+    }
+    this.lastOut = out;
     if (out > 6000 || out < -6000) out = softClip(out);     // ハードクリップ → ソフトクリップ
     return out;
   }
@@ -722,7 +743,9 @@ class OPMOperator extends FMOperator {
     if (this.am) e += am;
     e += this.tl << 3;
     if (e > 0x3ff) e = 0x3ff;
-    return this.noiseBit ? ENV_AMP[e] : -ENV_AMP[e];
+    const tg = ENV_AMP[e];
+    this.amp += (tg - this.amp) * AMP_K;
+    return this.noiseBit ? this.amp : -this.amp;
   }
 }
 
@@ -795,6 +818,7 @@ class YM2151 {
         case 0x08: {
           const ops = this.channels[data & 7].ops;
           for (let k = 0; k < 4; k++) ops[OP_ORDER[k]].setKey((data & (8 << k)) !== 0);
+          if (data & 0x78) this.channels[data & 7].dcPend = true;
           break;
         }
         case 0x0f: {
@@ -918,7 +942,8 @@ class YM2151 {
       this.egSub = 0;
       this.egCnt = (this.egCnt + 1) & 0xfffff;
       const cnt = this.egCnt;
-      for (const ch of this.channels) for (const op of ch.ops) op.clockEnv(cnt);
+      const cs = this.channels;
+      for (let i = 0; i < 8; i++) { const o = cs[i].ops; o[0].clockEnv(cnt); o[1].clockEnv(cnt); o[2].clockEnv(cnt); o[3].clockEnv(cnt); }
     }
     if (this.noiseEn) {
       this.noiseAcc += this.noiseStep;
@@ -1018,7 +1043,7 @@ class MSM6258 {
     this.signal = -2; this.stepIdx = 0; this.shift = 0;
     this.panL = true; this.panR = true;
 
-    this.prev = 0; this.cur = 0; this.acc = 0;
+    this.h0 = 0; this.h1 = 0; this.h2 = 0; this.h3 = 0; this.acc = 0; this.dac = 0;
     this.filtL = [new Biquad(), new Biquad()];
     this.filtR = [new Biquad(), new Biquad()];
     this.dcCoef = Math.pow(0.9995, 44100 / outRate);
@@ -1078,7 +1103,11 @@ class MSM6258 {
 
   // ADPCM チップ 1 サンプル分を進める (戻り値: ±32768 のリニア PCM)
   _tick() {
-    if (!this.playing) return 0;
+    if (!this.playing) {                            // 停止時は急にゼロへ落とさず滑らかに減衰 (クリック防止)
+      this.dac *= 0.85;
+      if (this.dac < 1 && this.dac > -1) this.dac = 0;
+      return this.dac;
+    }
     if (this.fCount > 0) {
       const nib = (this.fifo[this.fRead] >> this.shift) & 15;
       this.shift ^= 4;
@@ -1088,17 +1117,17 @@ class MSM6258 {
       let st = this.stepIdx + MSM_INDEX_SHIFT[nib & 7];
       this.stepIdx = st > 48 ? 48 : st < 0 ? 0 : st;
     }
-    return this.out12 ? (this.signal << 4) : ((this.signal & ~3) << 4);
+    return (this.dac = this.out12 ? (this.signal << 4) : ((this.signal & ~3) << 4));
   }
 
   renderSample() {
     this.acc += this.step;
     while (this.acc >= 1) {
       this.acc -= 1;
-      this.prev = this.cur;
-      this.cur = this._tick();
+      this.h0 = this.h1; this.h1 = this.h2; this.h2 = this.h3;
+      this.h3 = this._tick();
     }
-    const v = this.prev + (this.cur - this.prev) * this.acc;      // 線形補間
+    const v = cubic(this.h0, this.h1, this.h2, this.h3, this.acc);   // 3次補間 (低レートADPCMのイメージ成分を低減)
     this.tapOut[0] = v * MSM_GAIN;
     const a = v < 0 ? -v : v;
     const lv = a / 32768;
@@ -1136,6 +1165,7 @@ class VGMPlayer {
     this.playing = false;
     this.loopEnabled = true;
     this.ended = false;
+    this.fadeG = 0;                                          // 出力フェード (再生/一時停止のクリック防止)
 
     this.outRate = audioCtx.sampleRate;                      // チップはデバイスレートで直接合成する
     this.vgmPerOut = this.vgmRate / this.outRate;            // 出力1サンプルで進む VGM サンプル数
@@ -1285,15 +1315,14 @@ class VGMPlayer {
     const right = e.outputBuffer.getChannelData(1);
 
     for (let i = 0; i < left.length; i++) {
-      if (!this.playing || this.ended) {
-        left[i] = 0;
-        right[i] = 0;
-        continue;
-      }
-      const s = this._renderOneOut();
+      const live = this.playing && !this.ended;
+      this.fadeG += ((live ? 1 : 0) - this.fadeG) * 0.0015;   // 時定数 約14ms
+      if (!live && this.fadeG < 1e-4) { this.fadeG = 0; left[i] = 0; right[i] = 0; continue; }
+      const s = live ? this._renderOneOut() : this._renderChips();
       if (!s) { left[i] = 0; right[i] = 0; continue; }
-      left[i] = softOut(s[0]);
-      right[i] = softOut(s[1]);
+      const g = this.fadeG;
+      left[i] = softOut(s[0] * g);
+      right[i] = softOut(s[1] * g);
       this._scope[this._scopeIdx] = (left[i] + right[i]) * 0.5;
       this._scopeIdx = (this._scopeIdx + 1) & 2047;
       this._pushTaps();
@@ -1679,7 +1708,7 @@ scopeVis.amp = +amp.value; document.getElementById('scAmpV').textContent = 'x' +
 
 
 // ---- ファイル読み込み / 再生 ----
-const state = { audioCtx: null, player: null };
+const state = { audioCtx: null, player: null, fx: null };
 const statusEl = document.getElementById('status');
 function setStatus(text) { statusEl.textContent = text; }
 
@@ -1692,11 +1721,72 @@ async function gunzip(bytes) {
   return new Uint8Array(out);
 }
 
+
+// =====================================================================
+//  空間エフェクト (Web Audio ネイティブ処理: メインスレッド負荷なし)
+//   ステレオ拡張 → 初期反射+拡散残響 (合成IRのコンボルバ) → リミッタ
+// =====================================================================
+const FXP = { on: true, rev: 0.30, wid: 1.30 };
+
+function makeIR(ctx) {
+  const sr = ctx.sampleRate, n = (sr * 2.4) | 0, buf = ctx.createBuffer(2, n, sr);
+  const ER = [[.0071, .0113, .0177, .0239, .0317, .0409, .0533], [.0089, .0131, .0163, .0271, .0353, .0457, .0491]];
+  for (let c = 0; c < 2; c++) {
+    const d = buf.getChannelData(c);
+    let seed = 0x9e3779b9 ^ (c * 0x85ebca6b), lp = 0, hp = 0;
+    const pre = (0.014 * sr) | 0;
+    for (let i = pre; i < n; i++) {
+      seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+      const x = ((seed >>> 0) / 4294967296) * 2 - 1, t = (i - pre) / sr;
+      lp += (0.1 + 0.62 * Math.exp(-t * 2.2)) * (x - lp);           // 時間とともに高域が減衰
+      hp += 0.012 * (lp - hp);                                       // 低域のこもりを除去
+      d[i] = (lp - hp) * Math.exp(-6.9 * t / 1.9) * Math.min(1, t / 0.025);
+    }
+    ER[c].forEach((tm, k) => { d[(tm * sr) | 0] += (k & 1 ? -1 : 1) * 0.9 * Math.pow(0.8, k); });   // 初期反射
+  }
+  return buf;
+}
+
+class SpaceFX {
+  constructor(ctx) {
+    this.ctx = ctx;
+    const G = () => ctx.createGain();
+    this.input = G();
+    const sp = ctx.createChannelSplitter(2), mg = ctx.createChannelMerger(2);
+    const m = this.m = { ll: G(), rl: G(), lr: G(), rr: G() };
+    this.input.connect(sp);
+    sp.connect(m.ll, 0); sp.connect(m.rl, 0); sp.connect(m.lr, 1); sp.connect(m.rr, 1);
+    m.ll.connect(mg, 0, 0); m.lr.connect(mg, 0, 0); m.rl.connect(mg, 0, 1); m.rr.connect(mg, 0, 1);
+    this.dry = G(); this.wet = G(); const out = G();
+    this.conv = ctx.createConvolver(); this.conv.buffer = makeIR(ctx);
+    mg.connect(this.dry); this.dry.connect(out);
+    mg.connect(this.conv); this.conv.connect(this.wet); this.wet.connect(out);
+    const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 20;
+    const lim = ctx.createDynamicsCompressor();
+    lim.threshold.value = -4; lim.knee.value = 6; lim.ratio.value = 10; lim.attack.value = 0.004; lim.release.value = 0.15;
+    out.connect(hp); hp.connect(lim); lim.connect(ctx.destination);
+    this.apply(true);
+  }
+  apply(now) {
+    const t = this.ctx.currentTime, m = this.m;
+    const w = FXP.on ? FXP.wid : 1, a = (1 + w) / 2, b = (1 - w) / 2, rev = FXP.on ? FXP.rev : 0;
+    const set = (p, v) => { if (now) p.value = v; else p.setTargetAtTime(v, t, 0.03); };
+    set(m.ll.gain, a); set(m.rr.gain, a); set(m.rl.gain, b); set(m.lr.gain, b);
+    set(this.dry.gain, 1 - 0.35 * rev); set(this.wet.gain, rev * 0.9);
+  }
+}
+(function () {
+  const on = document.getElementById('fxOn'), rev = document.getElementById('fxRev'), wid = document.getElementById('fxWid');
+  const upd = () => { FXP.on = on.checked; FXP.rev = rev.value / 100; FXP.wid = wid.value / 100; if (state.fx) state.fx.apply(false); };
+  on.addEventListener('change', upd); rev.addEventListener('input', upd); wid.addEventListener('input', upd);
+})();
+
 async function ensureAudio() {
   if (!state.audioCtx) {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     state.audioCtx = new Ctx({ latencyHint: 'playback' });
   }
+  if (!state.fx) state.fx = new SpaceFX(state.audioCtx);
   if (state.audioCtx.state === 'suspended') await state.audioCtx.resume();
 }
 
@@ -1716,9 +1806,9 @@ async function loadFile(file) {
     }
 
     await ensureAudio();
-    if (state.player) { state.player.pause(); state.player.disconnect(); }
+    if (state.player) { const old = state.player; old.pause(); setTimeout(() => old.disconnect(), 120); }   // フェードアウト後に切断
     const player = new VGMPlayer(state.audioCtx);
-    player.connect(state.audioCtx.destination);
+    player.connect(state.fx.input);
     player.load(parser);
     player.play();
     state.player = player;
